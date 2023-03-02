@@ -2,20 +2,19 @@
 #!/usr/bin/env python3
 import time
 import threading
-import copy
 import cv2
 import numpy as np
 import rospy
 import onnxruntime as ort
 
 from sensor_msgs.msg import Image
-from std_srvs.srv import Trigger, SetBool
+from std_srvs.srv import Trigger, SetBool, Empty
 from std_msgs.msg import Bool
 
 MODEL_PATH = (
     "/home/hiwonder/pug/src/pug_alif/"
     "shoe_detection/shoe_yolov8n_single.onnx"
-)
+)                                                                                                                                                      
 CAMERA_TOPIC = "/csi_camera/image_rect_color"
 
 IMG_SIZE = 416
@@ -24,11 +23,13 @@ INFERENCE_INTERVAL = 0.5
 NMS_THRESHOLD = 0.45
 REQUIRED_SHOE_FRAMES = 5
 FACE_TIMEOUT_SECONDS = 10.0
+PATROL_STOP_SRV = "/waypoint_player/stop"
+PATROL_RESUME_SRV = "/waypoint_player/resume"
 
 
 class ShoeCameraTestSingle:
     def __init__(self):
-        rospy.init_node("shoe_camera_test_single", anonymous=False)
+        rospy.init_node("shoe_camera_test_single_onnx", anonymous=False)
         self.annotated_pub = rospy.Publisher(
             "/shoe_detection/annotated_image", Image, queue_size=1
         )
@@ -36,6 +37,11 @@ class ShoeCameraTestSingle:
         self.last_inference = 0.0
         self.frame_count = 0
         self.consecutive_shoe_frames = 0
+
+        self.inference_running = False
+        self.inference_lock = threading.Lock()
+        self.detection_lock = threading.Lock()
+        self.latest_detections = []
         self.face_mode_triggered = False
         self.face_found = False
         self.face_timeout_timer = None
@@ -46,14 +52,26 @@ class ShoeCameraTestSingle:
             self.face_found_callback, queue_size=1
         )
 
+        # Load ONNX model using CPUExecutionProvider.
         self.session = ort.InferenceSession(
             MODEL_PATH,
             providers=["CPUExecutionProvider"]
         )
         self.input_name = self.session.get_inputs()[0].name
+        self.input_shape = tuple(self.session.get_inputs()[0].shape)
+        self.output_shape = tuple(self.session.get_outputs()[0].shape)
 
-        rospy.loginfo("Single-class YOLO shoe model loaded")
+        if self.input_shape != (1, 3, IMG_SIZE, IMG_SIZE):
+            raise RuntimeError("Unexpected ONNX input shape: %s" % (self.input_shape,))
+        if self.output_shape != (1, 5, 3549):
+            raise RuntimeError("Unexpected ONNX output shape: %s" % (self.output_shape,))
+
+        rospy.loginfo("Single-class YOLO ONNX model loaded")
         rospy.loginfo("Model: %s", MODEL_PATH)
+        rospy.loginfo("Input shape: %s", self.input_shape)
+        rospy.loginfo("Output shape: %s", self.output_shape)
+        rospy.loginfo("Providers: %s", self.session.get_providers())
+
         rospy.loginfo("Subscribing to %s", CAMERA_TOPIC)
 
         self.sub = rospy.Subscriber(
@@ -120,7 +138,18 @@ class ShoeCameraTestSingle:
             self.face_found = False
             self.consecutive_shoe_frames = 0
 
+        self.call_patrol(PATROL_RESUME_SRV)
         rospy.loginfo("Reset complete; waiting for the next shoe")
+
+    def call_patrol(self, service_name):
+        # Patrol is optional: without the waypoint player this is just a warning.
+        try:
+            rospy.wait_for_service(service_name, timeout=1.0)
+            rospy.ServiceProxy(service_name, Empty)()
+            rospy.loginfo("Called %s", service_name)
+        except Exception as exc:
+            rospy.logwarn("Patrol service %s unavailable: %s",
+                          service_name, str(exc))
 
     def trigger_face_detection(self):
         with self.state_lock:
@@ -130,6 +159,7 @@ class ShoeCameraTestSingle:
 
         try:
             rospy.loginfo("Shoe detected for 5 consecutive frames")
+            self.call_patrol(PATROL_STOP_SRV)
 
             rospy.wait_for_service(
                 "/face_detect_custom/enter", timeout=5.0
@@ -185,13 +215,86 @@ class ShoeCameraTestSingle:
 
         except Exception as exc:
             rospy.logerr("Custom face detection trigger failed: %s", str(exc))
+        finally:
+            # Face mode never started, so don't leave the patrol stopped.
+            with self.state_lock:
+                triggered = self.face_mode_triggered
+            if not triggered:
+                self.call_patrol(PATROL_RESUME_SRV)
 
     def image_callback(self, msg):
-        now = time.time()
-        if now - self.last_inference < INFERENCE_INTERVAL:
-            return
+        # Display every camera frame, independently of YOLO inference.
+        try:
+            if msg.encoding != "rgb8":
+                rospy.logerr_throttle(
+                    5.0, "Expected rgb8 image, received %s", msg.encoding
+                )
+                return
 
-        self.last_inference = now
+            frame_rgb = np.frombuffer(
+                msg.data, dtype=np.uint8
+            ).reshape(
+                msg.height, msg.step // 3, 3
+            )[:, :msg.width, :]
+
+            # Draw straight on an RGB copy; green is the same in RGB and BGR.
+            frame = frame_rgb.copy()
+            height, width = frame.shape[:2]
+
+            with self.detection_lock:
+                detections = list(self.latest_detections)
+
+            for detection in detections:
+                x, y, w, h = detection["box"]
+                confidence = detection["confidence"]
+                cv2.rectangle(
+                    frame, (x, y), (x + w, y + h), (0, 255, 0), 2
+                )
+                cv2.putText(
+                    frame, "shoe {:.2f}".format(confidence),
+                    (x, max(20, y - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2
+                )
+
+            annotated_msg = Image()
+            annotated_msg.header = msg.header
+            annotated_msg.encoding = "rgb8"
+            annotated_msg.height = height
+            annotated_msg.width = width
+            annotated_msg.step = width * 3
+            annotated_msg.data = frame.tobytes()
+            self.annotated_pub.publish(annotated_msg)
+
+            now = time.time()
+            if now - self.last_inference >= INFERENCE_INTERVAL:
+                with self.inference_lock:
+                    if (
+                        not self.inference_running
+                        and now - self.last_inference >= INFERENCE_INTERVAL
+                    ):
+                        self.inference_running = True
+                        self.last_inference = now
+                        threading.Thread(
+                            target=self._inference_worker,
+                            args=(msg,),
+                            daemon=True
+                        ).start()
+
+        except Exception as exc:
+            rospy.logerr_throttle(
+                5.0, "Camera display error: %s", str(exc)
+            )
+
+    def _inference_worker(self, msg):
+        try:
+            self.process_inference(msg)
+        except Exception as exc:
+            rospy.logerr("ONNX worker error: %s", str(exc))
+        finally:
+            with self.inference_lock:
+                self.inference_running = False
+
+    def process_inference(self, msg):
         self.frame_count += 1
 
         try:
@@ -217,13 +320,15 @@ class ShoeCameraTestSingle:
             tensor = rgb.astype(np.float32) / 255.0
             tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
 
+            # Run inference using ONNX Runtime on the CPU.
             output = self.session.run(
-                None, {self.input_name: tensor}
+                None,
+                {self.input_name: tensor.astype(np.float32, copy=False)}
             )[0]
 
             if output.shape != (1, 5, 3549):
                 rospy.logerr(
-                    "Unexpected model output shape: %s",
+                    "Unexpected ONNX output shape: %s",
                     str(output.shape)
                 )
                 return
@@ -280,28 +385,15 @@ class ShoeCameraTestSingle:
                             "box": candidate_boxes[int(i)]
                         })
 
-            # Draw detections on the camera frame.
-            for detection in final_detections:
-                x, y, w, h = detection["box"]
-                confidence = detection["confidence"]
-                cv2.rectangle(
-                    frame, (x, y), (x + w, y + h), (0, 255, 0), 2
-                )
-                label = "shoe {:.2f}".format(confidence)
-                cv2.putText(
-                    frame, label, (x, max(20, y - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2
-                )
-
-            # Publish the annotated image for viewing from Windows.
-            annotated_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            annotated_msg = copy.deepcopy(msg)
-            annotated_msg.encoding = "rgb8"
-            annotated_msg.height = height
-            annotated_msg.width = width
-            annotated_msg.step = width * 3
-            annotated_msg.data = annotated_rgb.tobytes()
-            self.annotated_pub.publish(annotated_msg)
+            # Save the newest detections for the live display callback.
+            with self.detection_lock:
+                self.latest_detections = [
+                    {
+                        "confidence": detection["confidence"],
+                        "box": list(detection["box"])
+                    }
+                    for detection in final_detections
+                ]
 
             if final_detections:
                 self.consecutive_shoe_frames += 1
@@ -333,7 +425,7 @@ class ShoeCameraTestSingle:
                 )
 
         except Exception as exc:
-            rospy.logerr("Camera inference error: %s", str(exc))
+            rospy.logerr("ONNX camera inference error: %s", str(exc))
 
 
 if __name__ == "__main__":

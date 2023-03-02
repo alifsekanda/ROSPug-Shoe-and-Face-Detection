@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>shoe_face_test</name>
+  <version>0.0.1</version>
+  <description>Standalone shoe and face detection test</description>
+
+  <maintainer email="hiwonder@todo.todo">hiwonder</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+
+  <exec_depend>pug_app</exec_depend>
+  <exec_depend>pug_control</exec_depend>
+  <exec_depend>pug_description</exec_depend>
+  <exec_depend>ros_robot_controller</exec_depend>
+  <exec_depend>pug_peripherals</exec_depend>
+
+  <exec_depend>gscam</exec_depend>
+  <exec_depend>image_proc</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>joint_state_publisher</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+</package>

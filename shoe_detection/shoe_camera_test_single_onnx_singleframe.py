@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 import time
 import threading
@@ -8,21 +7,22 @@ import rospy
 import onnxruntime as ort
 
 from sensor_msgs.msg import Image
-from std_srvs.srv import Trigger, SetBool
+from std_srvs.srv import Trigger, SetBool, Empty
 from std_msgs.msg import Bool
 
 MODEL_PATH = (
-    "/home/hiwonder/pug/src/pug_alif/"
-    "shoe_detection/shoe_yolov8n_single.onnx"
+   "/home/hiwonder/best_jetson.onnx"
 )
 CAMERA_TOPIC = "/csi_camera/image_rect_color"
 
-IMG_SIZE = 416
+IMG_SIZE = 640
 CONF_THRESHOLD = 0.70
 INFERENCE_INTERVAL = 0.5
 NMS_THRESHOLD = 0.45
-REQUIRED_SHOE_FRAMES = 5
+REQUIRED_SHOE_FRAMES = 2
 FACE_TIMEOUT_SECONDS = 10.0
+PATROL_STOP_SRV = "/waypoint_player/stop"
+PATROL_RESUME_SRV = "/waypoint_player/resume"
 
 
 class ShoeCameraTestSingle:
@@ -61,7 +61,7 @@ class ShoeCameraTestSingle:
 
         if self.input_shape != (1, 3, IMG_SIZE, IMG_SIZE):
             raise RuntimeError("Unexpected ONNX input shape: %s" % (self.input_shape,))
-        if self.output_shape != (1, 5, 3549):
+        if self.output_shape != (1, 5, 8400):
             raise RuntimeError("Unexpected ONNX output shape: %s" % (self.output_shape,))
 
         rospy.loginfo("Single-class YOLO ONNX model loaded")
@@ -136,7 +136,18 @@ class ShoeCameraTestSingle:
             self.face_found = False
             self.consecutive_shoe_frames = 0
 
+        self.call_patrol(PATROL_RESUME_SRV)
         rospy.loginfo("Reset complete; waiting for the next shoe")
+
+    def call_patrol(self, service_name):
+        # Patrol is optional: without the waypoint player this is just a warning.
+        try:
+            rospy.wait_for_service(service_name, timeout=1.0)
+            rospy.ServiceProxy(service_name, Empty)()
+            rospy.loginfo("Called %s", service_name)
+        except Exception as exc:
+            rospy.logwarn("Patrol service %s unavailable: %s",
+                          service_name, str(exc))
 
     def trigger_face_detection(self):
         with self.state_lock:
@@ -145,7 +156,8 @@ class ShoeCameraTestSingle:
             self.face_found = False
 
         try:
-            rospy.loginfo("Shoe detected for 5 consecutive frames")
+            rospy.loginfo("Shoe detected for 2 consecutive frames")
+            self.call_patrol(PATROL_STOP_SRV)
 
             rospy.wait_for_service(
                 "/face_detect_custom/enter", timeout=5.0
@@ -201,6 +213,12 @@ class ShoeCameraTestSingle:
 
         except Exception as exc:
             rospy.logerr("Custom face detection trigger failed: %s", str(exc))
+        finally:
+            # Face mode never started, so don't leave the patrol stopped.
+            with self.state_lock:
+                triggered = self.face_mode_triggered
+            if not triggered:
+                self.call_patrol(PATROL_RESUME_SRV)
 
     def image_callback(self, msg):
         # Display every camera frame, independently of YOLO inference.
@@ -295,8 +313,30 @@ class ShoeCameraTestSingle:
             frame = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
             height, width = frame.shape[:2]
 
-            resized = cv2.resize(frame, (IMG_SIZE, IMG_SIZE))
-            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            # Preserve aspect ratio using YOLO letterbox preprocessing.
+            scale = min(IMG_SIZE / float(width), IMG_SIZE / float(height))
+            new_width = int(round(width * scale))
+            new_height = int(round(height * scale))
+
+            resized = cv2.resize(
+                frame, (new_width, new_height),
+                interpolation=cv2.INTER_LINEAR
+            )
+
+            pad_x = (IMG_SIZE - new_width) / 2.0
+            pad_y = (IMG_SIZE - new_height) / 2.0
+
+            left = int(round(pad_x - 0.1))
+            right = int(round(pad_x + 0.1))
+            top = int(round(pad_y - 0.1))
+            bottom = int(round(pad_y + 0.1))
+
+            letterboxed = cv2.copyMakeBorder(
+                resized, top, bottom, left, right,
+                cv2.BORDER_CONSTANT, value=(114, 114, 114)
+            )
+
+            rgb = cv2.cvtColor(letterboxed, cv2.COLOR_BGR2RGB)
             tensor = rgb.astype(np.float32) / 255.0
             tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
 
@@ -306,7 +346,7 @@ class ShoeCameraTestSingle:
                 {self.input_name: tensor.astype(np.float32, copy=False)}
             )[0]
 
-            if output.shape != (1, 5, 3549):
+            if output.shape != (1, 5, 8400):
                 rospy.logerr(
                     "Unexpected ONNX output shape: %s",
                     str(output.shape)
@@ -321,19 +361,16 @@ class ShoeCameraTestSingle:
                 confidences >= CONF_THRESHOLD
             )[0]
 
-            scale_x = width / float(IMG_SIZE)
-            scale_y = height / float(IMG_SIZE)
-
             candidate_boxes = []
             candidate_scores = []
 
             for idx in selected:
                 cx, cy, bw, bh = boxes[idx]
 
-                x1 = int((cx - bw / 2) * scale_x)
-                y1 = int((cy - bh / 2) * scale_y)
-                x2 = int((cx + bw / 2) * scale_x)
-                y2 = int((cy + bh / 2) * scale_y)
+                x1 = int(round((cx - bw / 2 - pad_x) / scale))
+                y1 = int(round((cy - bh / 2 - pad_y) / scale))
+                x2 = int(round((cx + bw / 2 - pad_x) / scale))
+                y2 = int(round((cy + bh / 2 - pad_y) / scale))
 
                 x1 = max(0, min(width - 1, x1))
                 y1 = max(0, min(height - 1, y1))

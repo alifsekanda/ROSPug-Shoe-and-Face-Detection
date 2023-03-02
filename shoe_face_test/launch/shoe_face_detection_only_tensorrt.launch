@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<launch>
+
+    <!-- Custom RFB-320 Face Detection -->
+    <node
+        pkg="shoe_face_test"
+        type="narrow.py"
+        name="face_detect_custom"
+        output="screen"
+        required="true"
+    />
+
+    <!-- TensorRT FP16 YOLO Shoe Detection -->
+    <node
+        pkg="shoe_face_test"
+        type="shoe_camera_test_single_tensorrt_1frame.py"
+        name="shoe_camera_test_single_tensorrt"
+        output="screen"
+        required="true"
+    />
+
+</launch>

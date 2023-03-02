@@ -1,36 +1,33 @@
-
 #!/usr/bin/env python3
 import time
 import threading
-import copy
 import cv2
 import numpy as np
 import rospy
-import tensorrt as trt
-import pycuda.driver as cuda
-import pycuda.autoinit
+import onnxruntime as ort
 
 from sensor_msgs.msg import Image
-from std_srvs.srv import Trigger, SetBool
+from std_srvs.srv import Trigger, SetBool, Empty
 from std_msgs.msg import Bool
 
-ENGINE_PATH = (
-    "/home/hiwonder/pug/src/pug_alif/"
-    "shoe_detection/shoe_yolov8n_single_fp16.engine"
+MODEL_PATH = (
+   "/home/hiwonder/best_jetson.onnx"
 )
 CAMERA_TOPIC = "/csi_camera/image_rect_color"
 
-IMG_SIZE = 416
+IMG_SIZE = 640
 CONF_THRESHOLD = 0.70
 INFERENCE_INTERVAL = 0.5
 NMS_THRESHOLD = 0.45
-REQUIRED_SHOE_FRAMES = 5
+REQUIRED_SHOE_FRAMES = 2
 FACE_TIMEOUT_SECONDS = 10.0
+PATROL_STOP_SRV = "/waypoint_player/stop"
+PATROL_RESUME_SRV = "/waypoint_player/resume"
 
 
 class ShoeCameraTestSingle:
     def __init__(self):
-        rospy.init_node("shoe_camera_test_single", anonymous=False)
+        rospy.init_node("shoe_camera_test_single_onnx", anonymous=False)
         self.annotated_pub = rospy.Publisher(
             "/shoe_detection/annotated_image", Image, queue_size=1
         )
@@ -53,61 +50,26 @@ class ShoeCameraTestSingle:
             self.face_found_callback, queue_size=1
         )
 
-        # TensorRT engine and CUDA buffers.
-        self.cuda_context = pycuda.autoinit.context
-        self.trt_logger = trt.Logger(trt.Logger.WARNING)
-        self.trt_runtime = trt.Runtime(self.trt_logger)
-
-        with open(ENGINE_PATH, "rb") as engine_file:
-            self.engine = self.trt_runtime.deserialize_cuda_engine(
-                engine_file.read()
-            )
-
-        if self.engine is None:
-            raise RuntimeError("Could not load TensorRT engine")
-
-        self.trt_context = self.engine.create_execution_context()
-        if self.trt_context is None:
-            raise RuntimeError("Could not create TensorRT execution context")
-
-        self.input_index = self.engine.get_binding_index("images")
-        self.output_index = self.engine.get_binding_index("output0")
-
-        self.input_shape = tuple(
-            self.engine.get_binding_shape(self.input_index)
+        # Load ONNX model using CPUExecutionProvider.
+        self.session = ort.InferenceSession(
+            MODEL_PATH,
+            providers=["CPUExecutionProvider"]
         )
-        self.output_shape = tuple(
-            self.engine.get_binding_shape(self.output_index)
-        )
+        self.input_name = self.session.get_inputs()[0].name
+        self.input_shape = tuple(self.session.get_inputs()[0].shape)
+        self.output_shape = tuple(self.session.get_outputs()[0].shape)
 
         if self.input_shape != (1, 3, IMG_SIZE, IMG_SIZE):
-            raise RuntimeError(
-                "Unexpected TensorRT input shape: %s" % (self.input_shape,)
-            )
+            raise RuntimeError("Unexpected ONNX input shape: %s" % (self.input_shape,))
+        if self.output_shape != (1, 5, 8400):
+            raise RuntimeError("Unexpected ONNX output shape: %s" % (self.output_shape,))
 
-        if self.output_shape != (1, 5, 3549):
-            raise RuntimeError(
-                "Unexpected TensorRT output shape: %s" % (self.output_shape,)
-            )
-
-        self.host_input = cuda.pagelocked_empty(
-            trt.volume(self.input_shape), dtype=np.float32
-        )
-        self.host_output = cuda.pagelocked_empty(
-            trt.volume(self.output_shape), dtype=np.float32
-        )
-
-        self.device_input = cuda.mem_alloc(self.host_input.nbytes)
-        self.device_output = cuda.mem_alloc(self.host_output.nbytes)
-
-        self.bindings = [0] * self.engine.num_bindings
-        self.bindings[self.input_index] = int(self.device_input)
-        self.bindings[self.output_index] = int(self.device_output)
-
-        rospy.loginfo("Single-class YOLO TensorRT engine loaded")
-        rospy.loginfo("Engine: %s", ENGINE_PATH)
+        rospy.loginfo("Single-class YOLO ONNX model loaded")
+        rospy.loginfo("Model: %s", MODEL_PATH)
         rospy.loginfo("Input shape: %s", self.input_shape)
         rospy.loginfo("Output shape: %s", self.output_shape)
+        rospy.loginfo("Providers: %s", self.session.get_providers())
+
         rospy.loginfo("Subscribing to %s", CAMERA_TOPIC)
 
         self.sub = rospy.Subscriber(
@@ -174,7 +136,18 @@ class ShoeCameraTestSingle:
             self.face_found = False
             self.consecutive_shoe_frames = 0
 
+        self.call_patrol(PATROL_RESUME_SRV)
         rospy.loginfo("Reset complete; waiting for the next shoe")
+
+    def call_patrol(self, service_name):
+        # Patrol is optional: without the waypoint player this is just a warning.
+        try:
+            rospy.wait_for_service(service_name, timeout=1.0)
+            rospy.ServiceProxy(service_name, Empty)()
+            rospy.loginfo("Called %s", service_name)
+        except Exception as exc:
+            rospy.logwarn("Patrol service %s unavailable: %s",
+                          service_name, str(exc))
 
     def trigger_face_detection(self):
         with self.state_lock:
@@ -183,7 +156,8 @@ class ShoeCameraTestSingle:
             self.face_found = False
 
         try:
-            rospy.loginfo("Shoe detected for 5 consecutive frames")
+            rospy.loginfo("Shoe detected for 2 consecutive frames")
+            self.call_patrol(PATROL_STOP_SRV)
 
             rospy.wait_for_service(
                 "/face_detect_custom/enter", timeout=5.0
@@ -239,6 +213,12 @@ class ShoeCameraTestSingle:
 
         except Exception as exc:
             rospy.logerr("Custom face detection trigger failed: %s", str(exc))
+        finally:
+            # Face mode never started, so don't leave the patrol stopped.
+            with self.state_lock:
+                triggered = self.face_mode_triggered
+            if not triggered:
+                self.call_patrol(PATROL_RESUME_SRV)
 
     def image_callback(self, msg):
         # Display every camera frame, independently of YOLO inference.
@@ -255,7 +235,8 @@ class ShoeCameraTestSingle:
                 msg.height, msg.step // 3, 3
             )[:, :msg.width, :]
 
-            frame = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+            # Draw straight on an RGB copy; green is the same in RGB and BGR.
+            frame = frame_rgb.copy()
             height, width = frame.shape[:2]
 
             with self.detection_lock:
@@ -273,13 +254,13 @@ class ShoeCameraTestSingle:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2
                 )
 
-            annotated_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            annotated_msg = copy.deepcopy(msg)
+            annotated_msg = Image()
+            annotated_msg.header = msg.header
             annotated_msg.encoding = "rgb8"
             annotated_msg.height = height
             annotated_msg.width = width
             annotated_msg.step = width * 3
-            annotated_msg.data = annotated_rgb.tobytes()
+            annotated_msg.data = frame.tobytes()
             self.annotated_pub.publish(annotated_msg)
 
             now = time.time()
@@ -303,21 +284,11 @@ class ShoeCameraTestSingle:
             )
 
     def _inference_worker(self, msg):
-        context_pushed = False
         try:
-            # CUDA contexts must be made current on this worker thread.
-            self.cuda_context.push()
-            context_pushed = True
             self.process_inference(msg)
         except Exception as exc:
-            rospy.logerr("TensorRT worker error: %s", str(exc))
+            rospy.logerr("ONNX worker error: %s", str(exc))
         finally:
-            if context_pushed:
-                try:
-                    cuda.Context.pop()
-                except Exception as exc:
-                    rospy.logerr("CUDA context cleanup error: %s", str(exc))
-
             with self.inference_lock:
                 self.inference_running = False
 
@@ -342,26 +313,42 @@ class ShoeCameraTestSingle:
             frame = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
             height, width = frame.shape[:2]
 
-            resized = cv2.resize(frame, (IMG_SIZE, IMG_SIZE))
-            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            # Preserve aspect ratio using YOLO letterbox preprocessing.
+            scale = min(IMG_SIZE / float(width), IMG_SIZE / float(height))
+            new_width = int(round(width * scale))
+            new_height = int(round(height * scale))
+
+            resized = cv2.resize(
+                frame, (new_width, new_height),
+                interpolation=cv2.INTER_LINEAR
+            )
+
+            pad_x = (IMG_SIZE - new_width) / 2.0
+            pad_y = (IMG_SIZE - new_height) / 2.0
+
+            left = int(round(pad_x - 0.1))
+            right = int(round(pad_x + 0.1))
+            top = int(round(pad_y - 0.1))
+            bottom = int(round(pad_y + 0.1))
+
+            letterboxed = cv2.copyMakeBorder(
+                resized, top, bottom, left, right,
+                cv2.BORDER_CONSTANT, value=(114, 114, 114)
+            )
+
+            rgb = cv2.cvtColor(letterboxed, cv2.COLOR_BGR2RGB)
             tensor = rgb.astype(np.float32) / 255.0
             tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
 
-            # Copy the preprocessed tensor to the GPU, run TensorRT,
-            # then copy predictions back for the existing postprocessing.
-            np.copyto(self.host_input, tensor.ravel())
-            cuda.memcpy_htod(self.device_input, self.host_input)
+            # Run inference using ONNX Runtime on the CPU.
+            output = self.session.run(
+                None,
+                {self.input_name: tensor.astype(np.float32, copy=False)}
+            )[0]
 
-            success = self.trt_context.execute_v2(self.bindings)
-            if not success:
-                raise RuntimeError("TensorRT execute_v2 failed")
-
-            cuda.memcpy_dtoh(self.host_output, self.device_output)
-            output = self.host_output.reshape(self.output_shape)
-
-            if output.shape != (1, 5, 3549):
+            if output.shape != (1, 5, 8400):
                 rospy.logerr(
-                    "Unexpected model output shape: %s",
+                    "Unexpected ONNX output shape: %s",
                     str(output.shape)
                 )
                 return
@@ -374,19 +361,16 @@ class ShoeCameraTestSingle:
                 confidences >= CONF_THRESHOLD
             )[0]
 
-            scale_x = width / float(IMG_SIZE)
-            scale_y = height / float(IMG_SIZE)
-
             candidate_boxes = []
             candidate_scores = []
 
             for idx in selected:
                 cx, cy, bw, bh = boxes[idx]
 
-                x1 = int((cx - bw / 2) * scale_x)
-                y1 = int((cy - bh / 2) * scale_y)
-                x2 = int((cx + bw / 2) * scale_x)
-                y2 = int((cy + bh / 2) * scale_y)
+                x1 = int(round((cx - bw / 2 - pad_x) / scale))
+                y1 = int(round((cy - bh / 2 - pad_y) / scale))
+                x2 = int(round((cx + bw / 2 - pad_x) / scale))
+                y2 = int(round((cy + bh / 2 - pad_y) / scale))
 
                 x1 = max(0, min(width - 1, x1))
                 y1 = max(0, min(height - 1, y1))
@@ -458,7 +442,7 @@ class ShoeCameraTestSingle:
                 )
 
         except Exception as exc:
-            rospy.logerr("Camera inference error: %s", str(exc))
+            rospy.logerr("ONNX camera inference error: %s", str(exc))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<launch>
+
+    <!-- CSI Camera -->
+    <include file="$(find pug_peripherals)/launch/csi_camera.launch"/>
+
+    <!-- Robot Controller -->
+    <include file="$(find ros_robot_controller)/launch/ros_robot_controller_node.launch">
+        <arg name="sim" value="False"/>
+        <arg name="freq" value="100"/>
+    </include>
+
+    <!-- Pug Control: provides /pug_control/run_action_group -->
+    <include file="$(find pug_control)/launch/pug_control.launch"/>
+
+    <!-- Custom RFB-320 Face Detection -->
+    <node
+        pkg="shoe_face_test"
+        type="narrow.py"
+        name="face_detect_custom"
+        output="screen"
+        required="true"
+    />
+
+    <!-- YOLO Shoe Detection -->
+    <node
+        pkg="shoe_face_test"
+        type="shoe_camera_test_single_tensorrt_1frame.py"
+        name="shoe_camera_test_single_tensorrt"
+        output="screen"
+        required="true"
+    />
+
+</launch>

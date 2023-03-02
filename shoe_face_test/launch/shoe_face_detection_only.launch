@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<launch>
+
+ 
+
+    <!-- Custom RFB-320 Face Detection -->
+    <node
+        pkg="shoe_face_test"
+        type="narrow.py"
+        name="face_detect_custom"
+        output="screen"
+        required="true"
+    />
+
+    <!-- YOLO Shoe Detection -->
+    <node
+        pkg="shoe_face_test"
+        type="shoe_camera_test_single_onnx.py"
+        name="shoe_camera_test_single_onnx"
+        output="screen"
+        required="true"
+    />
+
+</launch>

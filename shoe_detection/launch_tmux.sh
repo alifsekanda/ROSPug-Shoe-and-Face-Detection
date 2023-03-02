@@ -4,7 +4,7 @@
 tmux new-session -d -s rospug_session
 
 # Pane 0 (Top): Camera Launch & nvargus restart
-tmux send-keys -t rospug_session:0 "sudo systemctl restart nvargus-daemon && rosnode kill /csi_camera || true && roslaunch pug_peripherals csi_camera.launch" C-m
+tmux send-keys -t rospug_session:0 "sudo systemctl restart nvargus-daemon && rosnode kill /csi_camera/csi_camera_image_proc || true && roslaunch pug_peripherals csi_camera.launch" C-m
 
 # Split window horizontally for Pane 1 (Bottom Left)
 tmux split-window -v
